@@ -1,18 +1,39 @@
 package org.enthusia.rep.placeholder;
 
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
+import org.bukkit.ChatColor;
 import org.bukkit.OfflinePlayer;
+import org.enthusia.rep.CommendPlugin;
 import org.enthusia.rep.config.RepConfig;
-import org.enthusia.rep.rep.RepService;
+import org.enthusia.rep.effects.RepAppliedEffects;
 
-public class RepPlaceholderExpansion extends PlaceholderExpansion {
+import java.util.Locale;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
-    private final RepService repService;
-    private final RepConfig config;
+public final class RepPlaceholderExpansion extends PlaceholderExpansion {
 
-    public RepPlaceholderExpansion(RepService repService, RepConfig config) {
-        this.repService = repService;
-        this.config = config;
+    private final Supplier<String> versionSupplier;
+    private final Function<UUID, Integer> scoreLookup;
+    private final Supplier<RepConfig> configSupplier;
+
+    public RepPlaceholderExpansion(CommendPlugin plugin) {
+        this(
+                () -> plugin.getPluginMeta().getVersion(),
+                playerId -> plugin.getRepService().getScore(playerId),
+                plugin::getRepConfig
+        );
+    }
+
+    RepPlaceholderExpansion(
+            Supplier<String> versionSupplier,
+            Function<UUID, Integer> scoreLookup,
+            Supplier<RepConfig> configSupplier
+    ) {
+        this.versionSupplier = versionSupplier;
+        this.scoreLookup = scoreLookup;
+        this.configSupplier = configSupplier;
     }
 
     @Override
@@ -22,12 +43,12 @@ public class RepPlaceholderExpansion extends PlaceholderExpansion {
 
     @Override
     public String getAuthor() {
-        return "Lincoln";
+        return "Enthusia";
     }
 
     @Override
     public String getVersion() {
-        return "1.0.0";
+        return versionSupplier.get();
     }
 
     @Override
@@ -37,25 +58,39 @@ public class RepPlaceholderExpansion extends PlaceholderExpansion {
 
     @Override
     public String onRequest(OfflinePlayer player, String params) {
-        if (player == null || player.getUniqueId() == null) return "";
-        int score = repService.getScore(player.getUniqueId());
+        if (player == null || player.getUniqueId() == null) {
+            return "";
+        }
+        Integer score = scoreLookup.apply(player.getUniqueId());
+        RepConfig config = configSupplier.get();
+        if (score == null || config == null) {
+            return "";
+        }
+        return resolvePlaceholder(score, params, config);
+    }
 
-        if (params.equalsIgnoreCase("score")) {
-            return String.valueOf(score);
+    static String resolvePlaceholder(int score, String params, RepConfig config) {
+        if (params == null) {
+            return null;
         }
-        if (params.equalsIgnoreCase("score_colored")) {
-            return config.formatColoredScore(score);
-        }
-        if (params.equalsIgnoreCase("score_raw")) {
-            return Integer.toString(score);
-        }
-        if (params.equalsIgnoreCase("glowcolor")) {
-            if (score <= -20) return "&c"; // red
-            return "&f"; // white for all other scores
-        }
-        if (params.equalsIgnoreCase("color")) {
-            return config.colorForScore(score).toString();
-        }
-        return null;
+        String identifier = params.toLowerCase(Locale.ROOT);
+        return switch (identifier) {
+            case "score", "score_raw" -> Integer.toString(score);
+            case "score_colored" -> config.formatColoredScore(score);
+            case "color" -> config.colorForScore(score).toString();
+            case "glowcolor" -> legacyGlowColor(config.resolveEffects(score));
+            case "score_mm" -> MiniMessageColorTags.apply(config.colorForScore(score), Integer.toString(score));
+            case "color_mm" -> MiniMessageColorTags.opening(config.colorForScore(score));
+            case "glowcolor_mm" -> MiniMessageColorTags.opening(resolvedGlowColor(config.resolveEffects(score)));
+            default -> null;
+        };
+    }
+
+    private static String legacyGlowColor(RepAppliedEffects effects) {
+        return effects.glowColor() != null ? effects.glowColor().toString() : "&f";
+    }
+
+    private static ChatColor resolvedGlowColor(RepAppliedEffects effects) {
+        return effects.glowColor() != null ? effects.glowColor() : ChatColor.WHITE;
     }
 }

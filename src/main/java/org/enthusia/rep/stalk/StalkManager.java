@@ -2,197 +2,202 @@ package org.enthusia.rep.stalk;
 
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
-import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.Location;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.enthusia.rep.CommendPlugin;
+import org.enthusia.rep.config.RepConfig;
 import org.enthusia.rep.region.RegionManager;
 import org.enthusia.rep.rep.RepService;
-import org.enthusia.rep.stalk.StalkSubscription;
+import org.enthusia.rep.storage.PluginDataSnapshot;
 
-import java.io.File;
-import java.io.IOException;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-public class StalkManager implements Listener {
-
+public final class StalkManager implements Listener {
     private final CommendPlugin plugin;
-    private final RegionManager regions;
+    private final RegionManager regionManager;
     private final RepService repService;
-    private final File dataFile;
+    private final Runnable dirtyMarker;
+    private volatile RepConfig config;
 
-    private static class Subscription {
-        final UUID stalker;
-        final long expiresAt;
+    private final Map<UUID, Map<UUID, Long>> subscriptionsByTarget = new ConcurrentHashMap<>();
+    private final Map<UUID, RegionManager.LogicalZone> lastKnownZones = new ConcurrentHashMap<>();
 
-        Subscription(UUID stalker, long expiresAt) {
-            this.stalker = stalker;
-            this.expiresAt = expiresAt;
-        }
-    }
-
-    // target -> list of subscriptions
-    private final Map<UUID, List<Subscription>> byTarget = new ConcurrentHashMap<>();
-
-    // track last known warzone state
-    private final Map<UUID, Boolean> lastInWarzone = new ConcurrentHashMap<>();
-
-    public StalkManager(CommendPlugin plugin, RegionManager regions) {
+    public StalkManager(CommendPlugin plugin, RegionManager regionManager, RepService repService,
+                        RepConfig config, Runnable dirtyMarker) {
         this.plugin = plugin;
-        this.regions = regions;
-        this.repService = plugin.getRepService();
-        this.dataFile = new File(plugin.getDataFolder(), "stalks.yml");
-        load();
-        Bukkit.getPluginManager().registerEvents(this, plugin);
+        this.regionManager = regionManager;
+        this.repService = repService;
+        this.config = config;
+        this.dirtyMarker = dirtyMarker;
     }
 
-    public void addSubscription(UUID stalker, UUID target, long durationMillis) {
-        long expires = System.currentTimeMillis() + durationMillis;
-        byTarget.compute(target, (id, list) -> {
-            if (list == null) list = new ArrayList<>();
-            boolean updated = false;
-            for (int i = 0; i < list.size(); i++) {
-                Subscription s = list.get(i);
-                if (s.stalker.equals(stalker)) {
-                    list.set(i, new Subscription(stalker, expires));
-                    updated = true;
-                    break;
+    public void load(PluginDataSnapshot snapshot) {
+        subscriptionsByTarget.clear();
+        long now = System.currentTimeMillis();
+        for (PluginDataSnapshot.StalkEntry entry : snapshot.stalkEntries()) {
+            if (entry.expiresAt() > now) {
+                subscriptionsByTarget.computeIfAbsent(entry.targetId(), ignored -> new ConcurrentHashMap<>())
+                        .put(entry.stalkerId(), entry.expiresAt());
+            }
+        }
+        initializeOnlinePlayers();
+    }
+
+    public void reload(RepConfig config) {
+        this.config = config;
+        initializeOnlinePlayers();
+    }
+
+    private void initializeOnlinePlayers() {
+        lastKnownZones.clear();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            initialize(player);
+        }
+    }
+
+    public List<PluginDataSnapshot.StalkEntry> snapshotEntries() {
+        long now = System.currentTimeMillis();
+        List<PluginDataSnapshot.StalkEntry> entries = new ArrayList<>();
+        for (Map.Entry<UUID, Map<UUID, Long>> targetEntry : subscriptionsByTarget.entrySet()) {
+            for (Map.Entry<UUID, Long> stalkerEntry : targetEntry.getValue().entrySet()) {
+                if (stalkerEntry.getValue() > now) {
+                    entries.add(new PluginDataSnapshot.StalkEntry(stalkerEntry.getKey(), targetEntry.getKey(), stalkerEntry.getValue()));
                 }
             }
-            if (!updated) {
-                list.add(new Subscription(stalker, expires));
-            }
-            return list;
-        });
-        save();
-    }
-
-    public List<Subscription> getSubscriptionsOf(UUID target) {
-        return byTarget.getOrDefault(target, Collections.emptyList());
-    }
-
-    public void cancelSubscription(UUID stalker, UUID target) {
-        List<Subscription> list = byTarget.get(target);
-        if (list == null) return;
-        list.removeIf(s -> s.stalker.equals(stalker));
-        if (list.isEmpty()) {
-            byTarget.remove(target);
-        } else {
-            byTarget.put(target, list);
         }
-        save();
+        return entries;
     }
 
-    public boolean isStalkable(UUID target) {
-        return repService.getScore(target) <= -12;
+    public void addSubscription(UUID stalkerId, UUID targetId, long durationMillis) {
+        subscriptionsByTarget.computeIfAbsent(targetId, ignored -> new ConcurrentHashMap<>())
+                .put(stalkerId, System.currentTimeMillis() + durationMillis);
+        dirtyMarker.run();
     }
 
-    private void load() {
-        if (!dataFile.exists()) return;
-        YamlConfiguration cfg = YamlConfiguration.loadConfiguration(dataFile);
-        if (!cfg.isConfigurationSection("subs")) return;
+    public void cancelSubscription(UUID stalkerId, UUID targetId) {
+        Map<UUID, Long> entries = subscriptionsByTarget.get(targetId);
+        if (entries == null) return;
+        entries.remove(stalkerId);
+        if (entries.isEmpty()) subscriptionsByTarget.remove(targetId);
+        dirtyMarker.run();
+    }
+
+    public boolean isStalkable(UUID targetId) {
+        return repService.getScore(targetId) <= config.getEffectThresholds().stalkableAt;
+    }
+
+    public List<StalkSubscription> getSubscriptionsByStalker(UUID stalkerId) {
         long now = System.currentTimeMillis();
-        for (String key : cfg.getConfigurationSection("subs").getKeys(false)) {
-            UUID target = UUID.fromString(cfg.getString("subs." + key + ".target"));
-            UUID stalker = UUID.fromString(cfg.getString("subs." + key + ".stalker"));
-            long expires = cfg.getLong("subs." + key + ".expiresAt");
-            if (expires > now) {
-                addSubscription(stalker, target, expires - now);
-            }
-        }
-    }
-
-    private void save() {
-        YamlConfiguration cfg = new YamlConfiguration();
-        int idx = 0;
-        for (Map.Entry<UUID, List<Subscription>> e : byTarget.entrySet()) {
-            for (Subscription s : e.getValue()) {
-                String path = "subs." + (idx++);
-                cfg.set(path + ".target", e.getKey().toString());
-                cfg.set(path + ".stalker", s.stalker.toString());
-                cfg.set(path + ".expiresAt", s.expiresAt);
-            }
-        }
-        try {
-            cfg.save(dataFile);
-        } catch (IOException ex) {
-            plugin.getLogger().warning("Failed to save stalks.yml: " + ex.getMessage());
-        }
-    }
-
-    private List<UUID> getActiveStalkers(UUID target) {
-        List<Subscription> list = byTarget.get(target);
-        if (list == null || list.isEmpty()) return Collections.emptyList();
-
-        long now = System.currentTimeMillis();
-        List<Subscription> still = new ArrayList<>();
-        List<UUID> result = new ArrayList<>();
-
-        for (Subscription s : list) {
-            if (s.expiresAt > now) {
-                still.add(s);
-                result.add(s.stalker);
-            }
-        }
-
-        if (still.isEmpty()) {
-            byTarget.remove(target);
-        } else {
-            byTarget.put(target, still);
-        }
-        return result;
-    }
-
-    public List<StalkSubscription> getSubscriptionsByStalker(UUID stalker) {
         List<StalkSubscription> result = new ArrayList<>();
-        long now = System.currentTimeMillis();
-        for (Map.Entry<UUID, List<Subscription>> e : byTarget.entrySet()) {
-            for (Subscription s : e.getValue()) {
-                if (s.stalker.equals(stalker) && s.expiresAt > now) {
-                    result.add(new StalkSubscription(e.getKey(), s.expiresAt));
-                }
-            }
+        for (Map.Entry<UUID, Map<UUID, Long>> entry : subscriptionsByTarget.entrySet()) {
+            Long expiresAt = entry.getValue().get(stalkerId);
+            if (expiresAt != null && expiresAt > now) result.add(new StalkSubscription(entry.getKey(), expiresAt));
         }
         return result;
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onJoin(PlayerJoinEvent event) {
+        repService.rememberName(event.getPlayer().getUniqueId(), event.getPlayer().getName());
+        initialize(event.getPlayer());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onMove(PlayerMoveEvent event) {
+        Location to = event.getTo();
+        StalkMovementRouting.Mode mode = StalkMovementRouting.forMove(
+                event instanceof PlayerTeleportEvent,
+                to == null || sameBlock(event.getFrom(), to));
+        if (mode != StalkMovementRouting.Mode.IGNORE) {
+            observe(event.getPlayer(), to, mode);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onTeleport(PlayerTeleportEvent event) {
+        Location to = event.getTo();
+        if (to == null) return;
+        boolean sameWorld = event.getFrom().getWorld() == to.getWorld();
+        observe(event.getPlayer(), to, StalkMovementRouting.forTeleport(sameWorld));
     }
 
     @EventHandler
-    public void onPlayerMove(PlayerMoveEvent event) {
-        Player player = event.getPlayer();
-        UUID id = player.getUniqueId();
+    public void onWorldChange(PlayerChangedWorldEvent event) {
+        observe(event.getPlayer(), event.getPlayer().getLocation(), StalkMovementRouting.forWorldChange());
+    }
 
-        boolean wasIn = lastInWarzone.getOrDefault(id, false);
-        boolean nowIn = regions.isInWarzone(event.getTo());
+    @EventHandler
+    public void onDeath(PlayerDeathEvent event) {
+        lastKnownZones.remove(event.getEntity().getUniqueId());
+    }
 
-        if (wasIn == nowIn) {
-            return; // no change
-        }
+    @EventHandler
+    public void onRespawn(PlayerRespawnEvent event) {
+        UUID playerId = event.getPlayer().getUniqueId();
+        lastKnownZones.remove(playerId);
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            Player player = Bukkit.getPlayer(playerId);
+            if (player != null) initialize(player);
+        });
+    }
 
-        lastInWarzone.put(id, nowIn);
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        lastKnownZones.remove(event.getPlayer().getUniqueId());
+    }
 
-        List<UUID> stalkers = getActiveStalkers(id);
-        if (stalkers.isEmpty()) return;
+    private void initialize(Player player) {
+        observe(player, player.getLocation(), StalkMovementRouting.Mode.BASELINE);
+    }
 
-        String msg;
-        if (nowIn) {
-            msg = ChatColor.GOLD + "[Stalk] " + ChatColor.YELLOW + player.getName()
-                    + ChatColor.GOLD + " entered Warzone at "
-                    + ChatColor.YELLOW + player.getLocation().getBlockX() + " "
-                    + player.getLocation().getBlockY() + " "
-                    + player.getLocation().getBlockZ();
-        } else {
-            msg = ChatColor.GOLD + "[Stalk] " + ChatColor.YELLOW + player.getName()
-                    + ChatColor.GOLD + " left Warzone.";
-        }
+    private void observe(Player target, Location destination, StalkMovementRouting.Mode mode) {
+        UUID targetId = target.getUniqueId();
+        RegionManager.LogicalZone next = regionManager.resolveStalkingZone(destination);
+        RegionManager.LogicalZone previous = lastKnownZones.get(targetId);
+        StalkMovementRouting.Observation observation = StalkMovementRouting.observe(mode, previous, next);
+        lastKnownZones.put(targetId, observation.rememberedZone());
+        if (!observation.alert()) return;
+        notifyStalkers(targetId, ChatColor.GOLD + "[Stalk] " + ChatColor.YELLOW + target.getName()
+                + ChatColor.GOLD + " entered Warzone at " + ChatColor.YELLOW
+                + destination.getBlockX() + " " + destination.getBlockY() + " " + destination.getBlockZ());
+    }
 
-        for (UUID stalkerId : stalkers) {
-            Player stalker = Bukkit.getPlayer(stalkerId);
-            if (stalker != null && stalker.isOnline()) {
-                stalker.sendMessage(msg);
+    private boolean sameBlock(Location from, Location to) {
+        return from.getWorld() == to.getWorld() && from.getBlockX() == to.getBlockX()
+                && from.getBlockY() == to.getBlockY() && from.getBlockZ() == to.getBlockZ();
+    }
+
+    private void notifyStalkers(UUID targetId, String message) {
+        Map<UUID, Long> entries = subscriptionsByTarget.get(targetId);
+        if (entries == null || entries.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        List<UUID> expired = new ArrayList<>();
+        for (Map.Entry<UUID, Long> entry : entries.entrySet()) {
+            if (entry.getValue() <= now) {
+                expired.add(entry.getKey());
+                continue;
             }
+            Player stalker = Bukkit.getPlayer(entry.getKey());
+            if (stalker != null && stalker.isOnline()) stalker.sendMessage(message);
+        }
+        if (!expired.isEmpty()) {
+            expired.forEach(entries::remove);
+            if (entries.isEmpty()) subscriptionsByTarget.remove(targetId);
+            dirtyMarker.run();
         }
     }
 }

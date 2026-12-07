@@ -1,561 +1,1118 @@
-// src/main/java/org/enthusia/commend/rep/RepService.java
 package org.enthusia.rep.rep;
 
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
-import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
 import org.enthusia.rep.CommendPlugin;
-import org.enthusia.rep.config.RepConfig;
-import net.md_5.bungee.api.chat.ClickEvent;
-import net.md_5.bungee.api.chat.ComponentBuilder;
-import net.md_5.bungee.api.chat.HoverEvent;
+import org.enthusia.rep.analytics.ReputationAnalyticsService;
+import org.enthusia.rep.analytics.ReputationChangeAction;
+import org.enthusia.rep.analytics.ReputationChangeSource;
+import org.enthusia.rep.events.RepMilestoneReachedEvent;
+import org.enthusia.rep.events.RepScoreChangedEvent;
+import org.enthusia.rep.storage.PluginDataSnapshot;
 
-import java.io.File;
-import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.*;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
-public class RepService {
+public final class RepService {
+    private static final long ALT_WINDOW_MILLIS = 48L * 60L * 60L * 1000L;
 
-    private final CommendPlugin plugin;
-    private final File repFile;
-    private final File commendationFile;
-    private final File removedFile;
-    private final Map<UUID, Integer> repMap = new ConcurrentHashMap<>();
+    private final Runnable dirtyMarker;
+    private final Consumer<UUID> scoreChangeListener;
+    private final ReputationAnalyticsService analyticsService;
+    private final Consumer<AuditRecord> auditConsumer;
+    private final RepAlertPreferences alertPreferences;
 
-    private final Map<UUID, List<Commendation>> byTarget = new ConcurrentHashMap<>();
-    private final Map<UUID, Map<UUID, Commendation>> byGiver = new ConcurrentHashMap<>();
-    private final Map<String, Long> removalCooldown = new ConcurrentHashMap<>();
+    private volatile org.enthusia.rep.config.RepConfig repConfig;
+    private volatile Predicate<UUID> grantPolicy = ignored -> true;
 
-    private final Map<String, List<AltRepRecord>> altRecords = new ConcurrentHashMap<>();
-    private final List<SuspiciousRepCase> suspiciousCases = Collections.synchronizedList(new ArrayList<>());
-    private final List<RemovedRep> removedLog = Collections.synchronizedList(new ArrayList<>());
+    private final Map<UUID, Integer> scoreByPlayer = new ConcurrentHashMap<>();
+    private final Map<UUID, String> knownNames = new ConcurrentHashMap<>();
+    private final Map<UUID, List<Commendation>> commendationsByTarget = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<UUID, Commendation>> commendationsByGiver = new ConcurrentHashMap<>();
+    private final Map<RepPair, Long> removalCooldowns = new ConcurrentHashMap<>();
+    private final Map<String, List<AltRepRecord>> altRecordsByHash = new ConcurrentHashMap<>();
+    private final List<SuspiciousRepCase> suspiciousCases = new ArrayList<>();
+    private final List<RemovedRep> removedEntries = new ArrayList<>();
 
-    private RepConfig repConfig;
-
-    public RepService(CommendPlugin plugin) {
-        this.plugin = plugin;
-        this.repConfig = plugin.getRepConfig();
-        this.repFile = new File(plugin.getDataFolder(), "reputation.yml");
-        this.commendationFile = new File(plugin.getDataFolder(), "commendations.yml");
-        this.removedFile = new File(plugin.getDataFolder(), "removed-rep.yml");
-        loadRepScores();
-        loadCommendations();
-        loadRemoved();
+    public RepService(
+            CommendPlugin plugin,
+            org.enthusia.rep.config.RepConfig repConfig,
+            PluginDataSnapshot dataSnapshot,
+            Runnable dirtyMarker,
+            Consumer<UUID> scoreChangeListener,
+            ReputationAnalyticsService analyticsService
+    ) {
+        this(plugin, repConfig, dataSnapshot, dirtyMarker, scoreChangeListener, analyticsService, ignored -> { });
     }
 
-    private void loadRepScores() {
-        if (!repFile.exists()) return;
-        YamlConfiguration cfg = YamlConfiguration.loadConfiguration(repFile);
-        for (String key : cfg.getKeys(false)) {
-            try {
-                UUID uuid = UUID.fromString(key);
-                int score = cfg.getInt(key + ".score", 0);
-                repMap.put(uuid, score);
-            } catch (IllegalArgumentException ignored) {
+    public RepService(
+            CommendPlugin plugin,
+            org.enthusia.rep.config.RepConfig repConfig,
+            PluginDataSnapshot dataSnapshot,
+            Runnable dirtyMarker,
+            Consumer<UUID> scoreChangeListener,
+            ReputationAnalyticsService analyticsService,
+            Consumer<AuditRecord> auditConsumer
+    ) {
+        Objects.requireNonNull(plugin, "plugin");
+        this.repConfig = repConfig;
+        this.dirtyMarker = dirtyMarker;
+        this.scoreChangeListener = scoreChangeListener;
+        this.analyticsService = analyticsService;
+        this.auditConsumer = auditConsumer == null ? ignored -> { } : auditConsumer;
+        PluginDataSnapshot resolvedSnapshot = dataSnapshot == null ? PluginDataSnapshot.EMPTY : dataSnapshot;
+        this.alertPreferences = new RepAlertPreferences(
+                repConfig.areRepTradingAlertsEnabledByDefault(),
+                resolvedSnapshot.repTradingAlertPreferences());
+        loadSnapshot(resolvedSnapshot);
+    }
+
+    public void reload(org.enthusia.rep.config.RepConfig repConfig) {
+        this.repConfig = repConfig;
+        this.alertPreferences.reloadDefault(repConfig.areRepTradingAlertsEnabledByDefault());
+    }
+
+    public void setGrantPolicy(Predicate<UUID> grantPolicy) {
+        this.grantPolicy = Objects.requireNonNull(grantPolicy, "grantPolicy");
+    }
+
+    private void loadSnapshot(PluginDataSnapshot snapshot) {
+        scoreByPlayer.clear();
+        scoreByPlayer.putAll(snapshot.scores());
+
+        commendationsByTarget.clear();
+        commendationsByGiver.clear();
+        for (Commendation commendation : snapshot.commendations()) {
+            cacheCommendation(cloneCommendation(commendation), false);
+        }
+
+        synchronized (removedEntries) {
+            removedEntries.clear();
+            removedEntries.addAll(snapshot.removedEntries().stream().map(RemovedRep::copy).toList());
+        }
+        synchronized (suspiciousCases) {
+            suspiciousCases.clear();
+            suspiciousCases.addAll(snapshot.suspiciousCases().stream().map(SuspiciousRepCase::copy).toList());
+        }
+        removalCooldowns.clear();
+        long now = System.currentTimeMillis();
+        long cooldownMillis = repConfig.getEditCooldownMillis();
+        for (PluginDataSnapshot.RemovalCooldownEntry entry : snapshot.removalCooldowns()) {
+            if (RepRules.isCooldownActive(entry.removedAt(), now, cooldownMillis)) {
+                removalCooldowns.put(new RepPair(entry.giverId(), entry.targetId()), entry.removedAt());
+            }
+        }
+        rebuildAntiAbuseIndex();
+    }
+
+    private void rebuildAntiAbuseIndex() {
+        altRecordsByHash.clear();
+        for (List<Commendation> entries : commendationsByTarget.values()) {
+            synchronized (entries) {
+                for (Commendation commendation : entries) {
+                    if (commendation.getIpHash() == null || commendation.getIpHash().isBlank()) {
+                        continue;
+                    }
+                    altRecordsByHash.computeIfAbsent(commendation.getIpHash(), ignored -> new ArrayList<>())
+                            .add(new AltRepRecord(
+                                    commendation.getGiver(),
+                                    commendation.getTarget(),
+                                    commendation.isPositive(),
+                                    commendation.getLastEditedAt(),
+                                    commendation.getIpHash()));
+                }
             }
         }
     }
 
-    private void loadCommendations() {
-        if (!commendationFile.exists()) return;
-        YamlConfiguration cfg = YamlConfiguration.loadConfiguration(commendationFile);
-        ConfigurationSection root = cfg.getConfigurationSection("commendations");
-        if (root == null) return;
-
-        for (String idKey : root.getKeys(false)) {
-            ConfigurationSection sec = root.getConfigurationSection(idKey);
-            Commendation c = Commendation.fromSection(sec);
-            if (c != null) {
-                cacheCommendation(c, false);
+    public PluginDataSnapshot snapshot(PluginDataSnapshot base) {
+        Map<UUID, Integer> scores = new LinkedHashMap<>(scoreByPlayer);
+        List<Commendation> commendations = new ArrayList<>();
+        for (List<Commendation> entries : commendationsByTarget.values()) {
+            synchronized (entries) {
+                for (Commendation commendation : entries) {
+                    commendations.add(cloneCommendation(commendation));
+                }
             }
         }
+        commendations.sort(Comparator.comparingLong(Commendation::getCreatedAt));
+
+        List<RemovedRep> removed;
+        synchronized (removedEntries) {
+            removed = removedEntries.stream().map(RemovedRep::copy).toList();
+        }
+        List<SuspiciousRepCase> cases;
+        synchronized (suspiciousCases) {
+            cases = suspiciousCases.stream().map(SuspiciousRepCase::copy).toList();
+        }
+        long now = System.currentTimeMillis();
+        long cooldownMillis = repConfig.getEditCooldownMillis();
+        List<PluginDataSnapshot.RemovalCooldownEntry> cooldowns = removalCooldowns.entrySet().stream()
+                .filter(entry -> RepRules.isCooldownActive(entry.getValue(), now, cooldownMillis))
+                .map(entry -> new PluginDataSnapshot.RemovalCooldownEntry(
+                        entry.getKey().giverId(), entry.getKey().targetId(), entry.getValue()))
+                .toList();
+        return new PluginDataSnapshot(
+                scores,
+                commendations,
+                removed,
+                base.stalkEntries(),
+                base.reputationChanges(),
+                cases,
+                cooldowns,
+                alertPreferences.snapshot()
+        );
     }
 
-    private void loadRemoved() {
-        if (!removedFile.exists()) return;
-        YamlConfiguration cfg = YamlConfiguration.loadConfiguration(removedFile);
-        List<Map<?, ?>> list = cfg.getMapList("removed");
-        for (Map<?, ?> map : list) {
-            RemovedRep rep = RemovedRep.fromMap(map);
-            if (rep != null) removedLog.add(rep);
+    public int getScore(UUID playerId) {
+        return scoreByPlayer.getOrDefault(playerId, 0);
+    }
+
+    public Map<UUID, Integer> getScoresSnapshot() {
+        return Map.copyOf(scoreByPlayer);
+    }
+
+    public Map<RepCategory, Integer> getCategoryScores(UUID playerId) {
+        return Map.copyOf(RepRules.categoryScores(getCommendationsAbout(playerId)));
+    }
+
+    public Map<RepCategory, Integer> getAllCategoryScores(UUID playerId) {
+        return getCategoryScores(playerId);
+    }
+
+    public int getCategoryScore(UUID playerId, RepCategory category) {
+        if (category == null) {
+            return 0;
+        }
+        return getCategoryScores(playerId).getOrDefault(category.migratedCategory(), 0);
+    }
+
+    public int getWorstNegativeCategoryScore(UUID playerId) {
+        return getCategoryScores(playerId).entrySet().stream()
+                .filter(entry -> !entry.getKey().isPositive())
+                .mapToInt(Map.Entry::getValue)
+                .min()
+                .orElse(0);
+    }
+
+    public void setScore(UUID playerId, int score) {
+        applyScore(playerId, score, true);
+    }
+
+    public void setScoreByStaff(UUID playerId, int score, CommandSender actor) {
+        int oldScore = getScore(playerId);
+        applyScore(playerId, score, true);
+        recordStaffChange(playerId, actor, score - oldScore, ReputationChangeAction.SET,
+                ReputationChangeSource.ADMIN_CORRECTION, null, "Admin set", oldScore, score);
+    }
+
+    public void adjustScore(UUID playerId, int delta) {
+        if (delta != 0) {
+            applyScore(playerId, getScore(playerId) + delta, true);
         }
     }
 
-    public void saveAll() {
-        YamlConfiguration cfg = new YamlConfiguration();
-        for (Map.Entry<UUID, Integer> entry : repMap.entrySet()) {
-            String key = entry.getKey().toString();
-            cfg.set(key + ".score", entry.getValue());
+    public void adjustScoreByStaff(UUID playerId, int delta, CommandSender actor) {
+        if (delta == 0) {
+            return;
         }
-        try {
-            cfg.save(repFile);
-        } catch (IOException e) {
-            plugin.getLogger().warning("Failed to save reputation.yml: " + e.getMessage());
-        }
-
-        YamlConfiguration commendCfg = new YamlConfiguration();
-        int counter = 0;
-        for (List<Commendation> list : byTarget.values()) {
-            for (Commendation c : list) {
-                String path = "commendations." + (counter++);
-                commendCfg.createSection(path, c.serialize());
-            }
-        }
-        try {
-            commendCfg.save(commendationFile);
-        } catch (IOException e) {
-            plugin.getLogger().warning("Failed to save commendations.yml: " + e.getMessage());
-        }
-
-        YamlConfiguration removedCfg = new YamlConfiguration();
-        List<Map<String, Object>> removed = new ArrayList<>();
-        for (RemovedRep rep : removedLog) {
-            removed.add(rep.serialize());
-        }
-        removedCfg.set("removed", removed);
-        try {
-            removedCfg.save(removedFile);
-        } catch (IOException e) {
-            plugin.getLogger().warning("Failed to save removed-rep.yml: " + e.getMessage());
-        }
-    }
-
-    public int getScore(UUID uuid) {
-        return repMap.getOrDefault(uuid, 0);
-    }
-
-    public void setScore(UUID uuid, int score) {
-        repMap.put(uuid, score);
-    }
-
-    public void adjustScore(UUID uuid, int delta) {
-        int oldScore = getScore(uuid);
+        int oldScore = getScore(playerId);
         int newScore = oldScore + delta;
-        repMap.put(uuid, newScore);
-        if (oldScore != newScore) {
-            Bukkit.getPluginManager().callEvent(new org.enthusia.rep.events.RepMilestoneReachedEvent(uuid, oldScore, newScore));
+        applyScore(playerId, newScore, true);
+        recordStaffChange(playerId, actor, delta, ReputationChangeAction.ADJUST,
+                ReputationChangeSource.ADMIN_CORRECTION, null, "Admin adjustment", oldScore, newScore);
+    }
+
+    private void applyScore(UUID playerId, int newScore, boolean emitEvent) {
+        int oldScore = getScore(playerId);
+        scoreByPlayer.put(playerId, newScore);
+        if (oldScore == newScore) {
+            return;
+        }
+        dirtyMarker.run();
+        if (emitEvent) {
+            Bukkit.getPluginManager().callEvent(new RepScoreChangedEvent(playerId, oldScore, newScore));
+            if (repConfig.crossedEffectThreshold(oldScore, newScore)) {
+                Bukkit.getPluginManager().callEvent(new RepMilestoneReachedEvent(playerId, oldScore, newScore));
+            }
+        }
+        scoreChangeListener.accept(playerId);
+    }
+
+    public Commendation getCommendation(UUID giverId, UUID targetId) {
+        Map<UUID, Commendation> given = commendationsByGiver.get(giverId);
+        return given == null ? null : given.get(targetId);
+    }
+
+    public List<Commendation> getCommendationsAbout(UUID targetId) {
+        List<Commendation> commendations = commendationsByTarget.get(targetId);
+        if (commendations == null) {
+            return List.of();
+        }
+        synchronized (commendations) {
+            return List.copyOf(commendations);
         }
     }
 
-    public Commendation getCommendation(UUID giver, UUID target) {
-        Map<UUID, Commendation> map = byGiver.get(giver);
-        if (map == null) return null;
-        return map.get(target);
-    }
-
-    public List<Commendation> getCommendationsAbout(UUID target) {
-        return byTarget.getOrDefault(target, Collections.emptyList());
-    }
-
-    public List<Map.Entry<UUID, Integer>> top(int limit, boolean lowest) {
-        Comparator<Map.Entry<UUID, Integer>> cmp = Map.Entry.comparingByValue();
-        if (!lowest) cmp = cmp.reversed();
-        return repMap.entrySet().stream()
-                .sorted(cmp)
-                .limit(limit)
+    public List<Commendation> getReceivedCommendations(UUID targetId) {
+        return getCommendationsAbout(targetId).stream()
+                .sorted(Comparator.comparingLong(Commendation::getCreatedAt).reversed())
                 .toList();
     }
 
-    public String nameOf(UUID uuid) {
-        OfflinePlayer off = Bukkit.getOfflinePlayer(uuid);
-        return off.getName() != null ? off.getName() : uuid.toString().substring(0, 8);
+    public Commendation findCommendation(UUID giverId, UUID targetId, RepCategory category) {
+        Commendation commendation = getCommendation(giverId, targetId);
+        if (commendation == null || category == null) {
+            return null;
+        }
+        return commendation.getCategory() == category.migratedCategory() ? commendation : null;
     }
 
-    public CommendationResult addOrUpdateCommendation(UUID giver,
-                                                      UUID target,
-                                                      boolean positive,
-                                                      RepCategory category,
-                                                      String reasonText,
-                                                      String ipHash) {
-        long now = System.currentTimeMillis();
-        Commendation existing = getCommendation(giver, target);
-        if (existing == null) {
-            long remainingCd = getRemovalCooldownMillis(giver, target);
-            if (remainingCd > 0) {
-                return CommendationResult.cooldown(remainingCd);
+    public List<Commendation> recentCommendations(int limit) {
+        List<Commendation> commendations = new ArrayList<>();
+        for (List<Commendation> entries : commendationsByTarget.values()) {
+            synchronized (entries) {
+                commendations.addAll(entries);
             }
-            Commendation c = new Commendation(giver, target, positive, category, reasonText, now, now, ipHash);
-            cacheCommendation(c, true);
-            adjustScore(target, positive ? 1 : -1);
-            logAltRecord(ipHash, giver, target, positive, now);
-            removalCooldown.remove(key(giver, target));
-            notifyTeleport(target);
-            Bukkit.getPluginManager().callEvent(new org.enthusia.rep.events.CommendationGivenEvent(giver, target, positive));
-            Bukkit.getPluginManager().callEvent(new org.enthusia.rep.events.CommendationReceivedEvent(target, giver, positive, getScore(target)));
-            return CommendationResult.created(c);
+        }
+        return commendations.stream()
+                .sorted(Comparator.comparingLong(Commendation::getLastEditedAt).reversed())
+                .limit(Math.max(1, limit))
+                .toList();
+    }
+
+    /** Immutable copies safe for asynchronous integrations such as Plan. */
+    public List<Commendation> getCommendationSnapshotsAbout(UUID targetId) {
+        List<Commendation> entries = commendationsByTarget.get(targetId);
+        if (entries == null) {
+            return List.of();
+        }
+        synchronized (entries) {
+            return entries.stream().map(this::cloneCommendation).toList();
+        }
+    }
+
+    /** Immutable copies safe for asynchronous integrations such as Plan. */
+    public List<Commendation> recentCommendationSnapshots(int limit) {
+        List<Commendation> snapshots = new ArrayList<>();
+        for (List<Commendation> entries : commendationsByTarget.values()) {
+            synchronized (entries) {
+                entries.stream().map(this::cloneCommendation).forEach(snapshots::add);
+            }
+        }
+        return snapshots.stream()
+                .sorted(Comparator.comparingLong(Commendation::getLastEditedAt).reversed())
+                .limit(Math.max(1, limit))
+                .toList();
+    }
+
+    public List<Map.Entry<UUID, Integer>> top(int limit, boolean lowest) {
+        return leaderboard(null, lowest).stream().limit(Math.max(1, limit)).toList();
+    }
+
+    public List<Map.Entry<UUID, Integer>> leaderboard(RepCategory category, boolean lowest) {
+        Map<UUID, Integer> values = new LinkedHashMap<>();
+        if (category == null) {
+            Set<UUID> players = new LinkedHashSet<>(scoreByPlayer.keySet());
+            players.addAll(commendationsByTarget.keySet());
+            for (UUID playerId : players) {
+                values.put(playerId, getScore(playerId));
+            }
+        } else {
+            values.putAll(RepLeaderboardPopulation.categoryTotals(
+                    recentCommendations(Integer.MAX_VALUE), category));
+        }
+        return RepLeaderboardSorter.sort(values, lowest);
+    }
+
+    public boolean areTradingAlertsEnabled(UUID playerId) {
+        return alertPreferences.isEnabled(playerId);
+    }
+
+    public boolean toggleTradingAlerts(UUID playerId) {
+        boolean enabled = alertPreferences.toggle(playerId);
+        dirtyMarker.run();
+        return enabled;
+    }
+
+    public String nameOf(UUID playerId) {
+        OfflinePlayer player = Bukkit.getOfflinePlayer(playerId);
+        rememberName(playerId, player.getName());
+        return cachedNameOf(playerId);
+    }
+
+    public void rememberName(UUID playerId, String playerName) {
+        if (playerId != null && playerName != null && !playerName.isBlank()) {
+            knownNames.put(playerId, playerName);
+        }
+    }
+
+    /** Does not access Bukkit and is safe for asynchronous integrations. */
+    public String cachedNameOf(UUID playerId) {
+        if (playerId == null) {
+            return "unknown";
+        }
+        return knownNames.getOrDefault(playerId, playerId.toString().substring(0, 8));
+    }
+
+    public CommendationResult addOrUpdateCommendation(
+            UUID giverId,
+            UUID targetId,
+            boolean positive,
+            RepCategory category,
+            String reasonText,
+            String ipHash
+    ) {
+        Objects.requireNonNull(giverId, "giverId");
+        if (!grantPolicy.test(giverId)) {
+            return CommendationResult.blacklisted();
+        }
+        RepCategory normalizedCategory = RepRules.acceptedCategory(category, positive);
+        if (normalizedCategory == null) {
+            return CommendationResult.invalid();
         }
 
-        long sinceEdit = now - existing.getLastEditedAt();
-        if (sinceEdit < repConfig.getEditCooldownMillis()) {
-            return CommendationResult.cooldown(repConfig.getEditCooldownMillis() - sinceEdit);
+        long now = System.currentTimeMillis();
+        Commendation existing = getCommendation(giverId, targetId);
+        if (existing == null) {
+            long remainingCooldown = getRemovalCooldownMillis(giverId, targetId);
+            if (remainingCooldown > 0) {
+                return CommendationResult.cooldown(remainingCooldown);
+            }
+
+            int value = normalizedCategory.defaultScoreValue();
+            Commendation created = new Commendation(
+                    giverId, targetId, positive, normalizedCategory, reasonText,
+                    now, now, ipHash, value);
+            cacheCommendation(created, true);
+            int oldScore = getScore(targetId);
+            applyScore(targetId, oldScore + value, true);
+            recordPlayerChange(targetId, giverId, value, ReputationChangeAction.ADD,
+                    normalizedCategory, reasonText, oldScore, oldScore + value);
+            removalCooldowns.remove(key(giverId, targetId));
+            runAntiAbuseChecks(created, now);
+            dirtyMarker.run();
+
+            Bukkit.getPluginManager().callEvent(new org.enthusia.rep.events.CommendationGivenEvent(giverId, targetId, positive));
+            Bukkit.getPluginManager().callEvent(new org.enthusia.rep.events.CommendationReceivedEvent(targetId, giverId, positive, getScore(targetId)));
+            auditConsumer.accept(new AuditRecord(AuditAction.CREATED, cloneCommendation(created), value, getScore(targetId), now));
+            return CommendationResult.created(created);
         }
 
-        int delta = 0;
-        if (existing.isPositive() != positive) {
-            delta = positive ? 2 : -2;
+        long sinceLastEdit = now - existing.getLastEditedAt();
+        if (sinceLastEdit < repConfig.getEditCooldownMillis()) {
+            return CommendationResult.cooldown(repConfig.getEditCooldownMillis() - sinceLastEdit);
         }
-        existing.setPositive(positive);
-        existing.setCategory(category);
-        existing.setReasonText(reasonText);
-        existing.setLastEditedAt(now);
-        existing.setIpHash(ipHash);
-        adjustScore(target, delta);
-        logAltRecord(ipHash, giver, target, positive, now);
+
+        int delta = existing.applyUpdate(positive, normalizedCategory, reasonText, now, ipHash);
+        int oldScore = getScore(targetId);
+
         if (delta != 0) {
-            notifyTeleport(target);
+            applyScore(targetId, oldScore + delta, true);
         }
-        removalCooldown.remove(key(giver, target));
-        Bukkit.getPluginManager().callEvent(new org.enthusia.rep.events.CommendationEditedEvent(giver, target, positive));
+        recordPlayerChange(targetId, giverId, delta, ReputationChangeAction.UPDATE,
+                normalizedCategory, reasonText, oldScore, oldScore + delta);
+        removalCooldowns.remove(key(giverId, targetId));
+        rebuildAntiAbuseIndex();
+        runAntiAbuseChecks(existing, now);
+        dirtyMarker.run();
+
+        Bukkit.getPluginManager().callEvent(new org.enthusia.rep.events.CommendationEditedEvent(giverId, targetId, positive));
+        auditConsumer.accept(new AuditRecord(AuditAction.UPDATED, cloneCommendation(existing), delta, getScore(targetId), now));
         return CommendationResult.updated(existing, delta);
     }
 
-    private void notifyTeleport(UUID target) {
-        if (plugin.getTeleportIntegration() != null) {
-            plugin.getTeleportIntegration().updatePlayer(target);
+    public void removeCommendation(UUID giverId, UUID targetId) {
+        removeCommendationInternal(giverId, targetId, RemovalRequest.player(giverId, false));
+    }
+
+    public void removeCommendationWithCooldown(UUID giverId, UUID targetId) {
+        removeCommendationInternal(giverId, targetId, RemovalRequest.player(giverId, true));
+    }
+
+    public RemovedRep removeCommendationLogged(UUID removerId, UUID giverId, UUID targetId, boolean applyCooldown) {
+        return removeCommendationInternal(
+                giverId,
+                targetId,
+                RemovalRequest.staffGui(removerId, applyCooldown)
+        );
+    }
+
+    public RemovedRep removeCommendationByStaffCommand(
+            CommandSender actor,
+            UUID giverId,
+            UUID targetId,
+            boolean applyCooldown
+    ) {
+        return removeCommendationInternal(
+                giverId,
+                targetId,
+                RemovalRequest.staffCommand(actor, applyCooldown)
+        );
+    }
+
+    private RemovedRep removeCommendationInternal(UUID giverId, UUID targetId, RemovalRequest request) {
+        Commendation existing = removeFromIndexes(giverId, targetId);
+        if (existing == null) {
+            return null;
         }
+
+        long removedAt = System.currentTimeMillis();
+        int oldScore = getScore(targetId);
+        int delta = -existing.getScoreValue();
+        int newScore = oldScore + delta;
+        applyScore(targetId, newScore, true);
+        updateRemovalCooldown(giverId, targetId, removedAt, request.applyCooldown());
+        RemovedRep removedRep = appendRemovalLog(existing, removedAt, request);
+        recordChange(targetId, request.actorId(), delta, ReputationChangeAction.REMOVE, request.source(),
+                existing.getCategory(), existing.getReasonText(), oldScore, newScore);
+        rebuildAntiAbuseIndex();
+        dirtyMarker.run();
+        auditConsumer.accept(new AuditRecord(
+                AuditAction.REMOVED,
+                cloneCommendation(existing),
+                delta,
+                newScore,
+                removedAt,
+                request.actorId(),
+                resolveRemovalActorName(request)
+        ));
+        return removedRep;
     }
 
-    private void cacheCommendation(Commendation c, boolean replace) {
-        byTarget.computeIfAbsent(c.getTarget(), k -> new ArrayList<>());
-        byGiver.computeIfAbsent(c.getGiver(), k -> new HashMap<>());
-
-        // if replacing, remove old from target list
-        if (replace) {
-            Commendation old = byGiver.get(c.getGiver()).get(c.getTarget());
-            if (old != null) {
-                byTarget.get(c.getTarget()).removeIf(cm -> cm.getGiver().equals(c.getGiver()));
-            }
+    private Commendation removeFromIndexes(UUID giverId, UUID targetId) {
+        Map<UUID, Commendation> byGiver = commendationsByGiver.get(giverId);
+        if (byGiver == null) {
+            return null;
+        }
+        Commendation existing = byGiver.remove(targetId);
+        if (existing == null) {
+            return null;
+        }
+        if (byGiver.isEmpty()) {
+            commendationsByGiver.remove(giverId, byGiver);
         }
 
-        byTarget.get(c.getTarget()).add(c);
-        byGiver.get(c.getGiver()).put(c.getTarget(), c);
-    }
-
-    public void removeCommendation(UUID giver, UUID target) {
-        removeCommendationInternal(giver, target);
-    }
-
-    public void removeCommendationWithCooldown(UUID giver, UUID target) {
-        Commendation removed = removeCommendationInternal(giver, target);
-        if (removed != null) {
-            removalCooldown.put(key(giver, target), System.currentTimeMillis());
-        }
-    }
-
-    public boolean canEdit(UUID giver, UUID target) {
-        Commendation existing = getCommendation(giver, target);
-        long now = System.currentTimeMillis();
-        if (existing != null) {
-            long since = now - existing.getLastEditedAt();
-            return since >= repConfig.getEditCooldownMillis();
-        }
-        return getRemovalCooldownMillis(giver, target) <= 0;
-    }
-
-    public long getRemovalCooldownMillis(UUID giver, UUID target) {
-        Long ts = removalCooldown.get(key(giver, target));
-        if (ts == null) return 0;
-        long remaining = repConfig.getEditCooldownMillis() - (System.currentTimeMillis() - ts);
-        if (remaining <= 0) {
-            removalCooldown.remove(key(giver, target));
-            return 0;
-        }
-        return remaining;
-    }
-
-    private String key(UUID giver, UUID target) {
-        return giver.toString() + "->" + target.toString();
-    }
-
-    public void resetAll(UUID target) {
-        List<Commendation> list = byTarget.remove(target);
-        if (list != null) {
-            for (Commendation c : list) {
-                removeCommendationLogged(null, c.getGiver(), target, false);
-            }
-        }
-        notifyTeleport(target);
-    }
-
-    private void logAltRecord(String ipHash, UUID giver, UUID target, boolean positive, long time) {
-        if (ipHash == null || ipHash.isEmpty()) return;
-        AltRepRecord record = new AltRepRecord(giver, target, positive, time, ipHash);
-        altRecords.computeIfAbsent(ipHash, k -> new ArrayList<>()).add(record);
-
-        // crude detection: 2+ accounts on same hash downrepping same target within 48h
-        if (!positive) {
-            List<AltRepRecord> list = altRecords.get(ipHash);
-            if (list == null) return;
-            long window = 48L * 60L * 60L * 1000L;
-            Set<UUID> givers = new HashSet<>();
-            for (AltRepRecord r : list) {
-                if (!r.target().equals(target)) continue;
-                if (!r.positive() && time - r.timestamp() <= window) {
-                    givers.add(r.giver());
+        List<Commendation> byTarget = commendationsByTarget.get(targetId);
+        if (byTarget != null) {
+            synchronized (byTarget) {
+                byTarget.removeIf(commendation -> commendation.getGiver().equals(giverId));
+                if (byTarget.isEmpty()) {
+                    commendationsByTarget.remove(targetId, byTarget);
                 }
             }
-            if (givers.size() >= 2) {
-                SuspiciousRepCase c = new SuspiciousRepCase(target, ipHash, new ArrayList<>(givers), time);
-                suspiciousCases.add(c);
-                notifyStaff(c);
-            }
+        }
+        return existing;
+    }
+
+    private void updateRemovalCooldown(UUID giverId, UUID targetId, long removedAt, boolean applyCooldown) {
+        RepPair pair = key(giverId, targetId);
+        if (applyCooldown) {
+            removalCooldowns.put(pair, removedAt);
+        } else {
+            removalCooldowns.remove(pair);
         }
     }
 
-    private void notifyStaff(SuspiciousRepCase c) {
-        Bukkit.getOnlinePlayers().stream()
-                .filter(p -> p.hasPermission("enthusiacommend.rep.alert"))
-                .forEach(p -> {
-                    String targetArg = resolveTargetArg(c.getTarget());
-                    String inspectCmd = "/rep admin inspect " + targetArg + " " + c.ipHash();
-                    ComponentBuilder builder = new ComponentBuilder("ALT REP ALERT: IP group ")
-                            .color(net.md_5.bungee.api.ChatColor.RED)
-                            .append(c.ipHash())
-                            .color(net.md_5.bungee.api.ChatColor.YELLOW)
-                            .event(new ClickEvent(ClickEvent.Action.RUN_COMMAND, inspectCmd))
-                            .event(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
-                                    new ComponentBuilder("Click to inspect report")
-                                            .color(net.md_5.bungee.api.ChatColor.GRAY)
-                                            .create()))
-                            .append(" accounts ")
-                            .color(net.md_5.bungee.api.ChatColor.RED)
-                            .event((ClickEvent) null)
-                            .event((HoverEvent) null)
-                            .append(formatNames(c.givers()))
-                            .color(net.md_5.bungee.api.ChatColor.WHITE)
-                            .append(" down-repped ")
-                            .color(net.md_5.bungee.api.ChatColor.RED)
-                            .append(nameOf(c.getTarget()))
-                            .color(net.md_5.bungee.api.ChatColor.YELLOW)
-                            .append(".")
-                            .color(net.md_5.bungee.api.ChatColor.RED);
-                    p.spigot().sendMessage(builder.create());
-                }); // brief alert
-    }
-
-    private String formatNames(Collection<UUID> uuids) {
-        List<String> names = new ArrayList<>();
-        for (UUID u : uuids) {
-            names.add(nameOf(u));
+    private RemovedRep appendRemovalLog(Commendation existing, long removedAt, RemovalRequest request) {
+        if (!request.logRemoval()) {
+            return null;
         }
-        return String.join(", ", names);
+        RemovedRep removedRep = new RemovedRep(
+                nextRemovalId(),
+                cloneCommendation(existing),
+                removedAt,
+                request.actorId()
+        );
+        synchronized (removedEntries) {
+            removedEntries.add(removedRep);
+        }
+        return removedRep;
     }
 
-    private String resolveTargetArg(UUID target) {
-        OfflinePlayer off = Bukkit.getOfflinePlayer(target);
-        String name = off != null ? off.getName() : null;
-        return name != null ? name : target.toString();
+    private String resolveRemovalActorName(RemovalRequest request) {
+        if (request.actorName() != null) {
+            return request.actorName();
+        }
+        return request.actorId() == null ? "System" : nameOf(request.actorId());
     }
 
-    public String hashIp(String ip) {
-        if (ip == null) return null;
+    public boolean canEdit(UUID giverId, UUID targetId) {
+        Commendation existing = getCommendation(giverId, targetId);
+        if (existing != null) {
+            return System.currentTimeMillis() - existing.getLastEditedAt() >= repConfig.getEditCooldownMillis();
+        }
+        return getRemovalCooldownMillis(giverId, targetId) <= 0L;
+    }
+
+    public long getRemovalCooldownMillis(UUID giverId, UUID targetId) {
+        Long removedAt = removalCooldowns.get(key(giverId, targetId));
+        if (removedAt == null) {
+            return 0L;
+        }
+        long now = System.currentTimeMillis();
+        long cooldownMillis = repConfig.getEditCooldownMillis();
+        if (!RepRules.isCooldownActive(removedAt, now, cooldownMillis)) {
+            removalCooldowns.remove(key(giverId, targetId));
+            return 0L;
+        }
+        return cooldownMillis - (now - removedAt);
+    }
+
+    public void resetAll(UUID targetId) {
+        List<Commendation> current = new ArrayList<>(getCommendationsAbout(targetId));
+        for (Commendation commendation : current) {
+            removeCommendationInternal(
+                    commendation.getGiver(),
+                    targetId,
+                    RemovalRequest.system()
+            );
+        }
+    }
+
+    public void resetAllByStaff(UUID targetId, CommandSender actor) {
+        RemovalRequest request = RemovalRequest.staffCommand(actor, false);
+        List<Commendation> current = new ArrayList<>(getCommendationsAbout(targetId));
+        for (Commendation commendation : current) {
+            removeCommendationInternal(commendation.getGiver(), targetId, request);
+        }
+        int residualScore = getScore(targetId);
+        if (residualScore != 0) {
+            applyScore(targetId, 0, true);
+            recordStaffChange(targetId, actor, -residualScore, ReputationChangeAction.RESET,
+                    ReputationChangeSource.ADMIN_CORRECTION, null, "Admin reset residual", residualScore, 0);
+        }
+    }
+
+    public String hashIp(String ipAddress) {
+        return hashIpValue(ipAddress);
+    }
+
+    static String hashIpValue(String ipAddress) {
+        if (ipAddress == null || ipAddress.isBlank()) {
+            return null;
+        }
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest(ip.getBytes());
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < 8 && i < bytes.length; i++) {
-                sb.append(String.format("%02x", bytes[i]));
-            }
-            return sb.toString();
-        } catch (NoSuchAlgorithmException e) {
-            return Integer.toHexString(ip.hashCode());
+            byte[] bytes = digest.digest(ipAddress.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(bytes, 0, 8);
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("Required SHA-256 digest is unavailable.", exception);
         }
     }
 
     public List<SuspiciousRepCase> getSuspiciousCases() {
-        return suspiciousCases;
-    }
-
-    public void setRepConfig(RepConfig repConfig) {
-        this.repConfig = repConfig;
-    }
-
-    public RemovedRep removeCommendationLogged(UUID remover, UUID giver, UUID target, boolean applyCooldown) {
-        Commendation removed = removeCommendationInternal(giver, target);
-        if (removed == null) return null;
-        if (applyCooldown) {
-            removalCooldown.put(key(giver, target), System.currentTimeMillis());
+        synchronized (suspiciousCases) {
+            return suspiciousCases.stream().map(SuspiciousRepCase::copy).toList();
         }
-        RemovedRep record = new RemovedRep(nextRemovalId(), removed, System.currentTimeMillis(), remover);
-        removedLog.add(record);
-        return record;
     }
 
-    public boolean restoreRemoved(String id) {
-        if (id == null) return false;
-        RemovedRep record = null;
-        for (RemovedRep r : removedLog) {
-            if (id.equalsIgnoreCase(r.id())) {
-                record = r;
-                break;
+    public List<SuspiciousRepCase> getCasesForTarget(UUID targetId, boolean includeResolved) {
+        synchronized (suspiciousCases) {
+            return suspiciousCases.stream()
+                    .filter(entry -> entry.targetId.equals(targetId))
+                    .filter(entry -> includeResolved || !entry.resolved)
+                    .map(SuspiciousRepCase::copy)
+                    .toList();
+        }
+    }
+
+    public boolean resolveCase(UUID targetId, String key) {
+        boolean changed = false;
+        synchronized (suspiciousCases) {
+            for (SuspiciousRepCase entry : suspiciousCases) {
+                if (entry.targetId.equals(targetId) && entry.caseKey.equalsIgnoreCase(key) && !entry.resolved) {
+                    entry.resolved = true;
+                    changed = true;
+                }
             }
         }
-        if (record == null) return false;
-        Commendation c = record.commendation();
-        if (getCommendation(c.getGiver(), c.getTarget()) != null) {
-            return false; // already exists, refuse to overwrite
+        if (changed) {
+            dirtyMarker.run();
         }
-        cacheCommendation(cloneCommendation(c), true);
-        adjustScore(c.getTarget(), c.isPositive() ? 1 : -1);
-        removalCooldown.remove(key(c.getGiver(), c.getTarget()));
-        removedLog.remove(record);
-        notifyTeleport(c.getTarget());
-        return true;
+        return changed;
     }
 
     public List<RemovedRep> getRemovedLog() {
-        return List.copyOf(removedLog);
+        synchronized (removedEntries) {
+            return removedEntries.stream().map(RemovedRep::copy).toList();
+        }
     }
 
-    private Commendation cloneCommendation(Commendation c) {
-        return new Commendation(c.getGiver(), c.getTarget(), c.isPositive(), c.getCategory(),
-                c.getReasonText(), c.getCreatedAt(), c.getLastEditedAt(), c.getIpHash());
+    public boolean restoreRemoved(String id) {
+        return restoreRemoved(id, null);
     }
 
-    private Commendation removeCommendationInternal(UUID giver, UUID target) {
-        Commendation existing = getCommendation(giver, target);
-        if (existing == null) return null;
-        byGiver.computeIfPresent(giver, (g, map) -> {
-            map.remove(target);
-            return map.isEmpty() ? null : map;
-        });
-        byTarget.computeIfPresent(target, (t, list) -> {
-            list.removeIf(cm -> cm.getGiver().equals(giver));
-            return list.isEmpty() ? null : list;
-        });
-        adjustScore(target, existing.isPositive() ? -1 : 1);
-        notifyTeleport(target);
-        return existing;
+    public boolean restoreRemoved(String id, CommandSender actor) {
+        if (id == null || id.isBlank()) {
+            return false;
+        }
+        RemovedRep removed;
+        synchronized (removedEntries) {
+            removed = removedEntries.stream()
+                    .filter(entry -> id.equalsIgnoreCase(entry.removalId))
+                    .findFirst()
+                    .orElse(null);
+        }
+        if (removed == null) {
+            return false;
+        }
+
+        Commendation commendation = removed.removedCommendation;
+        if (getCommendation(commendation.getGiver(), commendation.getTarget()) != null) {
+            return false;
+        }
+
+        Commendation restored = cloneCommendation(commendation);
+        cacheCommendation(restored, true);
+        int oldScore = getScore(restored.getTarget());
+        int delta = restored.getScoreValue();
+        applyScore(restored.getTarget(), oldScore + delta, true);
+        removalCooldowns.remove(key(restored.getGiver(), restored.getTarget()));
+        synchronized (removedEntries) {
+            removedEntries.remove(removed);
+        }
+        if (actor != null) {
+            recordStaffChange(restored.getTarget(), actor, delta, ReputationChangeAction.RESTORE,
+                    ReputationChangeSource.STAFF_COMMAND, restored.getCategory(), restored.getReasonText(), oldScore, oldScore + delta);
+        } else {
+            recordChange(restored.getTarget(), restored.getGiver(), delta, ReputationChangeAction.RESTORE,
+                    ReputationChangeSource.SYSTEM, restored.getCategory(), restored.getReasonText(), oldScore, oldScore + delta);
+        }
+        rebuildAntiAbuseIndex();
+        dirtyMarker.run();
+        UUID auditActorId = actor instanceof Player player ? player.getUniqueId() : null;
+        String auditActorName = actor == null ? "System" : actor.getName();
+        auditConsumer.accept(new AuditRecord(AuditAction.RESTORED, cloneCommendation(restored), delta,
+                getScore(restored.getTarget()), System.currentTimeMillis(), auditActorId, auditActorName));
+        return true;
+    }
+
+    private void runAntiAbuseChecks(Commendation changed, long now) {
+        logAltRecord(changed.getIpHash(), changed.getGiver(), changed.getTarget(), changed.isPositive(), now);
+        checkReciprocity(changed, now);
+        if (!changed.isPositive()) {
+            checkNegativeCluster(changed.getTarget(), now);
+        }
+    }
+
+    private void logAltRecord(String ipHash, UUID giverId, UUID targetId, boolean positive, long timestamp) {
+        if (ipHash == null || ipHash.isBlank()) {
+            return;
+        }
+        List<AltRepRecord> records = altRecordsByHash.computeIfAbsent(ipHash, ignored -> new ArrayList<>());
+        synchronized (records) {
+            records.removeIf(record -> record.giverId.equals(giverId) && record.targetId.equals(targetId));
+            records.add(new AltRepRecord(giverId, targetId, positive, timestamp, ipHash));
+        }
+        if (positive) {
+            return;
+        }
+
+        Set<UUID> givers = new LinkedHashSet<>();
+        synchronized (records) {
+            for (AltRepRecord record : records) {
+                if (record.targetId.equals(targetId)
+                        && !record.positive
+                        && timestamp >= record.timestamp
+                        && timestamp - record.timestamp <= ALT_WINDOW_MILLIS) {
+                    givers.add(record.giverId);
+                }
+            }
+        }
+        if (givers.size() >= 2) {
+            createCaseIfAbsent(targetId, "ALT_IP", ipHash, new ArrayList<>(givers), timestamp,
+                    "Multiple accounts on the same IP hash down-repped this player within 48 hours.");
+        }
+    }
+
+    private void checkReciprocity(Commendation changed, long now) {
+        Commendation reverse = getCommendation(changed.getTarget(), changed.getGiver());
+        if (!RepRules.isRecentReciprocal(reverse, now)) {
+            return;
+        }
+        List<UUID> participants = List.of(changed.getGiver(), changed.getTarget());
+        String first = changed.getGiver().compareTo(changed.getTarget()) <= 0
+                ? changed.getGiver().toString() : changed.getTarget().toString();
+        String second = changed.getGiver().compareTo(changed.getTarget()) <= 0
+                ? changed.getTarget().toString() : changed.getGiver().toString();
+        createCaseIfAbsent(changed.getTarget(), "RECIPROCITY", first + "-" + second,
+                participants, now, "The two players exchanged reputation within 24 hours.");
+    }
+
+    private void checkNegativeCluster(UUID targetId, long now) {
+        Set<UUID> givers = RepRules.recentNegativeGivers(getCommendationsAbout(targetId), now);
+        if (givers.size() >= RepRules.CLUSTER_MIN_GIVERS) {
+            createCaseIfAbsent(targetId, "CLUSTER_DOWNREP", targetId.toString(), new ArrayList<>(givers), now,
+                    givers.size() + " distinct players down-repped this target within 6 hours.");
+        }
+    }
+
+    private void createCaseIfAbsent(UUID targetId, String type, String caseKey, List<UUID> givers,
+                                    long timestamp, String detail) {
+        SuspiciousRepCase created = null;
+        synchronized (suspiciousCases) {
+            boolean duplicate = suspiciousCases.stream().anyMatch(entry ->
+                    !entry.resolved
+                            && entry.targetId.equals(targetId)
+                            && entry.type.equals(type)
+                            && entry.caseKey.equalsIgnoreCase(caseKey));
+            if (!duplicate) {
+                created = new SuspiciousRepCase(targetId, type, caseKey, givers, timestamp, false, detail);
+                suspiciousCases.add(created);
+            }
+        }
+        if (created != null) {
+            dirtyMarker.run();
+            notifyStaff(created);
+        }
+    }
+
+    private void notifyStaff(SuspiciousRepCase caseData) {
+        String targetArgument = resolveTargetArgument(caseData.targetId);
+        String inspectCommand = "/rep admin inspect " + targetArgument + " " + caseData.caseKey;
+        Component message = Component.text("REP ALERT: ", NamedTextColor.RED)
+                .append(Component.text(caseData.type, NamedTextColor.YELLOW))
+                .append(Component.text(" involving ", NamedTextColor.RED))
+                .append(Component.text(nameOf(caseData.targetId), NamedTextColor.YELLOW))
+                .append(Component.text(" [inspect]", NamedTextColor.AQUA)
+                        .clickEvent(ClickEvent.runCommand(inspectCommand))
+                        .hoverEvent(HoverEvent.showText(Component.text(caseData.detail, NamedTextColor.GRAY))));
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (player.hasPermission("enthusiacommend.rep.alert")
+                    && alertPreferences.isEnabled(player.getUniqueId())) {
+                player.sendMessage(message);
+            }
+        }
+    }
+
+    private void recordPlayerChange(UUID targetId, UUID actorId, int delta, ReputationChangeAction action,
+                                    RepCategory category, String reason, int oldScore, int newScore) {
+        if (analyticsService != null) {
+            analyticsService.recordPlayerChange(targetId, actorId, delta, action, category, reason, oldScore, newScore);
+        }
+    }
+
+    private void recordStaffChange(UUID targetId, CommandSender actor, int delta, ReputationChangeAction action,
+                                   ReputationChangeSource source, RepCategory category, String reason,
+                                   int oldScore, int newScore) {
+        if (analyticsService != null) {
+            analyticsService.recordStaffChange(targetId, actor, delta, action, source, category, reason, oldScore, newScore);
+        }
+    }
+
+    private void recordChange(UUID targetId, UUID actorId, int delta, ReputationChangeAction action,
+                              ReputationChangeSource source, RepCategory category, String reason,
+                              int oldScore, int newScore) {
+        if (analyticsService == null) {
+            return;
+        }
+        if (source == ReputationChangeSource.PLAYER_ACTION) {
+            analyticsService.recordPlayerChange(targetId, actorId, delta, action, category, reason, oldScore, newScore);
+        } else {
+            analyticsService.recordChange(targetId, actorId, null, delta, action, source, category, reason, oldScore, newScore);
+        }
+    }
+
+    private void cacheCommendation(Commendation commendation, boolean replaceExisting) {
+        List<Commendation> targetEntries = commendationsByTarget.computeIfAbsent(
+                commendation.getTarget(), ignored -> java.util.Collections.synchronizedList(new ArrayList<>()));
+        Map<UUID, Commendation> giverEntries = commendationsByGiver.computeIfAbsent(
+                commendation.getGiver(), ignored -> new ConcurrentHashMap<>());
+        if (replaceExisting) {
+            Commendation previous = giverEntries.get(commendation.getTarget());
+            if (previous != null) {
+                synchronized (targetEntries) {
+                    targetEntries.removeIf(entry -> entry.getGiver().equals(commendation.getGiver()));
+                }
+            }
+        }
+        synchronized (targetEntries) {
+            targetEntries.add(commendation);
+        }
+        giverEntries.put(commendation.getTarget(), commendation);
+    }
+
+    private String resolveTargetArgument(UUID targetId) {
+        OfflinePlayer player = Bukkit.getOfflinePlayer(targetId);
+        return player.getName() != null ? player.getName() : targetId.toString();
+    }
+
+    private RepPair key(UUID giverId, UUID targetId) {
+        return new RepPair(giverId, targetId);
+    }
+
+    private Commendation cloneCommendation(Commendation commendation) {
+        return commendation.snapshot();
     }
 
     private String nextRemovalId() {
         return UUID.randomUUID().toString().substring(0, 8);
     }
 
-    public List<SuspiciousRepCase> getCasesForTarget(UUID target, boolean includeResolved) {
-        List<SuspiciousRepCase> result = new ArrayList<>();
-        for (SuspiciousRepCase c : suspiciousCases) {
-            if (!Objects.equals(c.getTarget(), target)) continue;
-            if (!includeResolved && c.isResolved()) continue;
-            result.add(c);
-        }
-        return result;
+    private record RepPair(UUID giverId, UUID targetId) {
     }
 
-    public boolean resolveCase(UUID target, String ipHash) {
-        boolean changed = false;
-        for (SuspiciousRepCase c : suspiciousCases) {
-            if (Objects.equals(c.getTarget(), target) && c.ipHash().equalsIgnoreCase(ipHash)) {
-                c.setResolved(true);
-                changed = true;
-            }
+    private record RemovalRequest(
+            boolean applyCooldown,
+            boolean logRemoval,
+            UUID actorId,
+            String actorName,
+            ReputationChangeSource source
+    ) {
+        private static RemovalRequest player(UUID giverId, boolean applyCooldown) {
+            return new RemovalRequest(
+                    applyCooldown,
+                    false,
+                    giverId,
+                    null,
+                    ReputationChangeSource.PLAYER_ACTION
+            );
         }
-        return changed;
+
+        private static RemovalRequest staffGui(UUID removerId, boolean applyCooldown) {
+            return new RemovalRequest(
+                    applyCooldown,
+                    true,
+                    removerId,
+                    removerId == null ? "Console" : null,
+                    ReputationChangeSource.STAFF_GUI
+            );
+        }
+
+        private static RemovalRequest staffCommand(CommandSender actor, boolean applyCooldown) {
+            UUID actorId = actor instanceof Player player ? player.getUniqueId() : null;
+            String actorName = actor == null ? "Console" : actor.getName();
+            return new RemovalRequest(
+                    applyCooldown,
+                    true,
+                    actorId,
+                    actorName,
+                    ReputationChangeSource.STAFF_COMMAND
+            );
+        }
+
+        private static RemovalRequest system() {
+            return new RemovalRequest(
+                    false,
+                    true,
+                    null,
+                    "System",
+                    ReputationChangeSource.SYSTEM
+            );
+        }
     }
 
-    public record AltRepRecord(UUID giver, UUID target, boolean positive, long timestamp, String ipHash) {}
+    private record AltRepRecord(UUID giverId, UUID targetId, boolean positive, long timestamp, String ipHash) {
+    }
+
+    public record AuditRecord(AuditAction action, Commendation commendation, int scoreDelta,
+                              int newTotal, long timestamp, UUID actorId, String actorName) {
+        public AuditRecord(AuditAction action, Commendation commendation, int scoreDelta,
+                           int newTotal, long timestamp) {
+            this(action, commendation, scoreDelta, newTotal, timestamp, null, null);
+        }
+    }
+
+    public enum AuditAction {
+        CREATED,
+        UPDATED,
+        REMOVED,
+        RESTORED
+    }
 
     public static final class SuspiciousRepCase {
-        private final UUID target;
-        private final String ipHash;
-        private final List<UUID> givers;
+        private final UUID targetId;
+        private final String type;
+        private final String caseKey;
+        private final List<UUID> giverIds;
         private final long createdAt;
         private boolean resolved;
+        private final String detail;
 
-        public SuspiciousRepCase(UUID target, String ipHash, List<UUID> givers, long createdAt) {
-            this.target = target;
-            this.ipHash = ipHash;
-            this.givers = givers;
+        public SuspiciousRepCase(UUID targetId, String type, String caseKey, List<UUID> giverIds,
+                                 long createdAt, boolean resolved, String detail) {
+            this.targetId = targetId;
+            this.type = type == null ? "UNKNOWN" : type;
+            this.caseKey = caseKey == null ? this.type : caseKey;
+            this.giverIds = List.copyOf(giverIds == null ? List.of() : giverIds);
             this.createdAt = createdAt;
-            this.resolved = false;
-        }
-
-        public UUID getTarget() {
-            return target;
-        }
-
-        public String ipHash() {
-            return ipHash;
-        }
-
-        public List<UUID> givers() {
-            return givers;
-        }
-
-        public long getCreatedAt() {
-            return createdAt;
-        }
-
-        public boolean isResolved() {
-            return resolved;
-        }
-
-        public void setResolved(boolean resolved) {
             this.resolved = resolved;
-        }
-    }
-
-    public record CommendationResult(boolean success,
-                                     boolean created,
-                                     Commendation commendation,
-                                     long cooldownRemainingMillis,
-                                     int repDelta) {
-        public static CommendationResult created(Commendation c) {
-            return new CommendationResult(true, true, c, 0, c.isPositive() ? 1 : -1);
+            this.detail = detail == null ? "" : detail;
         }
 
-        public static CommendationResult updated(Commendation c, int delta) {
-            return new CommendationResult(true, false, c, 0, delta);
+        /** Compatibility constructor for older in-memory callers. */
+        public SuspiciousRepCase(UUID targetId, String key, List<UUID> giverIds, long createdAt, boolean resolved) {
+            this(targetId, "ALT_IP", key, giverIds, createdAt, resolved, "");
         }
 
-        public static CommendationResult cooldown(long millis) {
-            return new CommendationResult(false, false, null, millis, 0);
-        }
-    }
+        public UUID getTarget() { return targetId; }
+        public String ipHash() { return caseKey; }
+        public String type() { return type; }
+        public String key() { return caseKey; }
+        public List<UUID> givers() { return giverIds; }
+        public long getCreatedAt() { return createdAt; }
+        public boolean isResolved() { return resolved; }
+        public String detail() { return detail; }
 
-    public record RemovedRep(String id, Commendation commendation, long removedAt, UUID removedBy) {
         public Map<String, Object> serialize() {
-            Map<String, Object> map = new HashMap<>(commendation.serialize());
-            map.put("id", id);
-            map.put("removedAt", removedAt);
-            if (removedBy != null) {
-                map.put("removedBy", removedBy.toString());
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("target", targetId.toString());
+            map.put("type", type);
+            map.put("key", caseKey);
+            map.put("givers", giverIds.stream().map(UUID::toString).toList());
+            map.put("createdAt", createdAt);
+            map.put("resolved", resolved);
+            map.put("detail", detail);
+            return map;
+        }
+
+        public static SuspiciousRepCase fromMap(Map<?, ?> raw) {
+            try {
+                UUID target = UUID.fromString(String.valueOf(raw.get("target")));
+                String type = Objects.toString(raw.get("type"), "ALT_IP");
+                String key = Objects.toString(raw.get("key"), Objects.toString(raw.get("ipHash"), type));
+                List<UUID> givers = new ArrayList<>();
+                Object rawGivers = raw.get("givers");
+                if (rawGivers instanceof Collection<?> values) {
+                    for (Object value : values) {
+                        try {
+                            givers.add(UUID.fromString(String.valueOf(value)));
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                }
+                long createdAt = raw.get("createdAt") instanceof Number value ? value.longValue() : System.currentTimeMillis();
+                boolean resolved = raw.get("resolved") instanceof Boolean value
+                        ? value : Boolean.parseBoolean(String.valueOf(raw.get("resolved")));
+                String detail = Objects.toString(raw.get("detail"), "");
+                return new SuspiciousRepCase(target, type, key, givers, createdAt, resolved, detail);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+
+        public SuspiciousRepCase copy() {
+            return new SuspiciousRepCase(targetId, type, caseKey, giverIds, createdAt, resolved, detail);
+        }
+    }
+
+    public record CommendationResult(boolean success, boolean created, Commendation commendation,
+                                      long cooldownRemainingMillis, int repDelta, Failure failure) {
+        public enum Failure {
+            NONE,
+            COOLDOWN,
+            INVALID_CATEGORY,
+            REPUTATION_BLACKLISTED
+        }
+
+        public static CommendationResult created(Commendation commendation) {
+            return new CommendationResult(true, true, commendation, 0L,
+                    commendation.getScoreValue(), Failure.NONE);
+        }
+
+        public static CommendationResult updated(Commendation commendation, int delta) {
+            return new CommendationResult(true, false, commendation, 0L, delta, Failure.NONE);
+        }
+
+        public static CommendationResult cooldown(long remainingMillis) {
+            return new CommendationResult(false, false, null, remainingMillis, 0, Failure.COOLDOWN);
+        }
+
+        public static CommendationResult invalid() {
+            return new CommendationResult(false, false, null, 0L, 0, Failure.INVALID_CATEGORY);
+        }
+
+        public static CommendationResult blacklisted() {
+            return new CommendationResult(false, false, null, 0L, 0, Failure.REPUTATION_BLACKLISTED);
+        }
+    }
+
+    public static final class RemovedRep {
+        private final String removalId;
+        private final Commendation removedCommendation;
+        private final long removedAtMillis;
+        private final UUID removerId;
+
+        public RemovedRep(String id, Commendation commendation, long removedAt, UUID removedBy) {
+            this.removalId = id;
+            this.removedCommendation = commendation;
+            this.removedAtMillis = removedAt;
+            this.removerId = removedBy;
+        }
+
+        public String id() { return removalId; }
+        public Commendation commendation() { return removedCommendation; }
+        public long removedAt() { return removedAtMillis; }
+        public UUID removedBy() { return removerId; }
+
+        public Map<String, Object> serialize() {
+            Map<String, Object> map = new LinkedHashMap<>(removedCommendation.serialize());
+            map.put("id", removalId);
+            map.put("removedAt", removedAtMillis);
+            if (removerId != null) {
+                map.put("removedBy", removerId.toString());
             }
             return map;
         }
 
         public static RemovedRep fromMap(Map<?, ?> raw) {
             try {
-                Object idObj = raw.get("id");
-                if (idObj == null) return null;
-                String id = idObj.toString();
+                String id = String.valueOf(raw.get("id"));
                 UUID giver = UUID.fromString(String.valueOf(raw.get("giver")));
                 UUID target = UUID.fromString(String.valueOf(raw.get("target")));
-                boolean positive = raw.get("positive") instanceof Boolean b ? b : Boolean.parseBoolean(String.valueOf(raw.get("positive")));
-                String catRaw = String.valueOf(raw.get("category"));
-                RepCategory category = RepCategory.valueOf(catRaw);
+                boolean positive = raw.get("positive") instanceof Boolean flag
+                        ? flag : Boolean.parseBoolean(String.valueOf(raw.get("positive")));
+                RepCategory category = RepCategory.fromStored(Objects.toString(raw.get("category"), null), positive);
                 String reason = Objects.toString(raw.get("reason"), "");
-                long createdAt = raw.get("createdAt") instanceof Number n ? n.longValue() : System.currentTimeMillis();
-                long lastEditedAt = raw.get("lastEditedAt") instanceof Number n2 ? n2.longValue() : createdAt;
+                long createdAt = raw.get("createdAt") instanceof Number value ? value.longValue() : Instant.now().toEpochMilli();
+                long lastEditedAt = raw.get("lastEditedAt") instanceof Number value ? value.longValue() : createdAt;
                 String ipHash = raw.get("ipHash") != null ? raw.get("ipHash").toString() : null;
-                Commendation c = new Commendation(giver, target, positive, category, reason, createdAt, lastEditedAt, ipHash);
-                long removedAt = raw.get("removedAt") instanceof Number n3 ? n3.longValue() : System.currentTimeMillis();
-                UUID removedBy = null;
-                Object rb = raw.get("removedBy");
-                if (rb != null) {
-                    try {
-                        removedBy = UUID.fromString(rb.toString());
-                    } catch (IllegalArgumentException ignored) {
-                    }
-                }
-                return new RemovedRep(id, c, removedAt, removedBy);
-            } catch (Exception ex) {
+                int scoreValue = raw.get("scoreValue") instanceof Number value
+                        ? value.intValue() : positive ? 1 : -1;
+                long removedAt = raw.get("removedAt") instanceof Number value ? value.longValue() : Instant.now().toEpochMilli();
+                UUID removedBy = raw.get("removedBy") == null ? null : UUID.fromString(String.valueOf(raw.get("removedBy")));
+                Commendation commendation = new Commendation(
+                        giver, target, positive, category, reason, createdAt, lastEditedAt, ipHash, scoreValue);
+                return new RemovedRep(id, commendation, removedAt, removedBy);
+            } catch (Exception ignored) {
                 return null;
             }
+        }
+
+        public RemovedRep copy() {
+            Commendation copied = new Commendation(
+                    removedCommendation.getGiver(),
+                    removedCommendation.getTarget(),
+                    removedCommendation.isPositive(),
+                    removedCommendation.getCategory(),
+                    removedCommendation.getReasonText(),
+                    removedCommendation.getCreatedAt(),
+                    removedCommendation.getLastEditedAt(),
+                    removedCommendation.getIpHash(),
+                    removedCommendation.getScoreValue());
+            return new RemovedRep(removalId, copied, removedAtMillis, removerId);
         }
     }
 }

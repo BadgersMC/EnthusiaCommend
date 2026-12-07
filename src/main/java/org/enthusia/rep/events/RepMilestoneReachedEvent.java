@@ -5,9 +5,6 @@ import org.bukkit.event.HandlerList;
 
 import java.util.UUID;
 
-/**
- * Fired when a player's rep score crosses a milestone threshold.
- */
 public class RepMilestoneReachedEvent extends Event {
 
     private static final HandlerList HANDLERS = new HandlerList();
@@ -26,6 +23,8 @@ public class RepMilestoneReachedEvent extends Event {
     public int getOldScore() { return oldScore; }
     public int getNewScore() { return newScore; }
 
-    @Override public HandlerList getHandlers() { return HANDLERS; }
+    @Override
+    public HandlerList getHandlers() { return HANDLERS; }
+
     public static HandlerList getHandlerList() { return HANDLERS; }
 }

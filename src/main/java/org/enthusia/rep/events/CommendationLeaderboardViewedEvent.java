@@ -19,5 +19,6 @@ public class CommendationLeaderboardViewedEvent extends Event {
 
     @Override
     public HandlerList getHandlers() { return HANDLERS; }
+
     public static HandlerList getHandlerList() { return HANDLERS; }
 }

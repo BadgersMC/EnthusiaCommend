@@ -5,9 +5,6 @@ import org.bukkit.event.HandlerList;
 
 import java.util.UUID;
 
-/**
- * Fired when a player gives a new commendation to someone.
- */
 public class CommendationGivenEvent extends Event {
 
     private static final HandlerList HANDLERS = new HandlerList();
@@ -26,6 +23,8 @@ public class CommendationGivenEvent extends Event {
     public UUID getTargetId() { return targetId; }
     public boolean isPositive() { return positive; }
 
-    @Override public HandlerList getHandlers() { return HANDLERS; }
+    @Override
+    public HandlerList getHandlers() { return HANDLERS; }
+
     public static HandlerList getHandlerList() { return HANDLERS; }
 }

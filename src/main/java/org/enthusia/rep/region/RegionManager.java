@@ -1,102 +1,146 @@
 package org.enthusia.rep.region;
 
-import org.bukkit.Bukkit;
 import org.bukkit.Location;
-import org.bukkit.World;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.enthusia.rep.CommendPlugin;
+import org.enthusia.rep.config.LegacyRegionConfigMigration;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
-public class RegionManager {
-
-    private final List<CuboidRegion> spawnRegions = new ArrayList<>();
-    private final List<CuboidRegion> warzoneRegions = new ArrayList<>();
+public final class RegionManager {
+    private static final int COORDINATE_COMPONENTS = 3;
+    private volatile List<CuboidRegion> marketRegions = List.of();
+    private volatile List<CuboidRegion> spawnRegions = List.of();
+    private volatile List<CuboidRegion> warzoneRegions = List.of();
+    private volatile Set<String> managedWorlds = Set.of();
 
     public RegionManager(CommendPlugin plugin) {
-        reload(plugin);
+        reload(plugin.getConfig(), plugin);
     }
 
-    public void reload(CommendPlugin plugin) {
-        spawnRegions.clear();
-        warzoneRegions.clear();
+    public void reload(FileConfiguration config, CommendPlugin plugin) {
+        if (LegacyRegionConfigMigration.migrate(config)) {
+            plugin.saveConfig();
+            plugin.getLogger().info("Migrated untouched legacy spawn/warzone region defaults.");
+        }
 
-        FileConfiguration config = plugin.getConfig();
-
-        loadRegionList(config, "regions.spawn", spawnRegions);
-        loadRegionList(config, "regions.warzone", warzoneRegions);
-
-        plugin.getLogger().info("Loaded " + spawnRegions.size() + " spawn regions and "
-                + warzoneRegions.size() + " warzone regions.");
+        List<CuboidRegion> market = new ArrayList<>();
+        List<CuboidRegion> spawn = new ArrayList<>();
+        List<CuboidRegion> warzone = new ArrayList<>();
+        loadRegionList(config, "regions.market", market);
+        loadRegionList(config, "regions.spawn", spawn);
+        loadRegionList(config, "regions.warzone", warzone);
+        this.marketRegions = List.copyOf(market);
+        this.spawnRegions = List.copyOf(spawn);
+        this.warzoneRegions = List.copyOf(warzone);
+        Set<String> worlds = new HashSet<>();
+        market.forEach(region -> worlds.add(region.worldName()));
+        spawn.forEach(region -> worlds.add(region.worldName()));
+        warzone.forEach(region -> worlds.add(region.worldName()));
+        this.managedWorlds = Set.copyOf(worlds);
+        plugin.getLogger().info("Loaded logical reputation zones: " + marketRegions.size() + " market, "
+                + spawnRegions.size() + " spawn, and " + warzoneRegions.size() + " warzone cuboids.");
     }
 
-    @SuppressWarnings("unchecked")
     private void loadRegionList(FileConfiguration config, String path, List<CuboidRegion> out) {
         List<Map<?, ?>> list = config.getMapList(path);
-        if (list == null || list.isEmpty()) return;
-
         for (Map<?, ?> map : list) {
-            if (map == null) continue;
-
-            Object worldObj = map.get("world");
-            Object minObj = map.get("min");
-            Object maxObj = map.get("max");
-
-            if (worldObj == null || minObj == null || maxObj == null) continue;
-
-            String worldName = String.valueOf(worldObj);
-            World world = Bukkit.getWorld(worldName);
-            if (world == null) continue;
-
-            int[] min = parseCoord(String.valueOf(minObj));
-            int[] max = parseCoord(String.valueOf(maxObj));
-            if (min == null || max == null) continue;
-
-            CuboidRegion region = new CuboidRegion(
-                    world.getName(),
-                    Math.min(min[0], max[0]),
-                    Math.min(min[1], max[1]),
-                    Math.min(min[2], max[2]),
-                    Math.max(min[0], max[0]),
-                    Math.max(min[1], max[1]),
-                    Math.max(min[2], max[2])
-            );
-            out.add(region);
+            if (map == null || map.get("world") == null) {
+                continue;
+            }
+            String worldName = String.valueOf(map.get("world"));
+            CuboidRegion region = parseRegion(worldName, map.get("min"), map.get("max"));
+            if (region != null) {
+                out.add(region);
+            }
         }
     }
 
-    private int[] parseCoord(String value) {
-        String[] parts = value.split(",");
-        if (parts.length != 3) return null;
-        try {
-            int x = Integer.parseInt(parts[0].trim());
-            int y = Integer.parseInt(parts[1].trim());
-            int z = Integer.parseInt(parts[2].trim());
-            return new int[]{x, y, z};
-        } catch (NumberFormatException e) {
+    static CuboidRegion parseRegion(String worldName, Object minimum, Object maximum) {
+        if (worldName == null || worldName.isBlank() || minimum == null || maximum == null) {
             return null;
         }
+        Optional<int[]> minimumCoordinates = parseCoord(String.valueOf(minimum));
+        Optional<int[]> maximumCoordinates = parseCoord(String.valueOf(maximum));
+        if (minimumCoordinates.isEmpty() || maximumCoordinates.isEmpty()) {
+            return null;
+        }
+        int[] min = minimumCoordinates.orElseThrow();
+        int[] max = maximumCoordinates.orElseThrow();
+        return new CuboidRegion(worldName,
+                Math.min(min[0], max[0]), Math.min(min[1], max[1]), Math.min(min[2], max[2]),
+                Math.max(min[0], max[0]), Math.max(min[1], max[1]), Math.max(min[2], max[2]));
     }
 
-    public boolean isInSpawn(Location loc) {
-        if (loc == null) return false;
-        for (CuboidRegion region : spawnRegions) {
-            if (region.contains(loc)) return true;
+    private static Optional<int[]> parseCoord(String value) {
+        String[] parts = value.split(",");
+        if (parts.length != COORDINATE_COMPONENTS) return Optional.empty();
+        try {
+            return Optional.of(new int[] {
+                    Integer.parseInt(parts[0].trim()),
+                    Integer.parseInt(parts[1].trim()),
+                    Integer.parseInt(parts[2].trim())
+            });
+        } catch (NumberFormatException ignored) {
+            return Optional.empty();
+        }
+    }
+
+    public LogicalZone resolveZone(Location location) {
+        boolean managed = isManaged(location);
+        return LogicalZoneResolver.resolveGeneral(isInSpawn(location), isInWarzone(location), managed);
+    }
+
+    /** Stalking zones are intentionally horizontal and ignore the configured Y coordinates. */
+    public LogicalZone resolveStalkingZone(Location location) {
+        boolean managed = isManaged(location);
+        return LogicalZoneResolver.resolveStalking(
+                containsHorizontally(marketRegions, location),
+                containsHorizontally(spawnRegions, location),
+                containsHorizontally(warzoneRegions, location),
+                managed);
+    }
+
+    public boolean isInMarket(Location location) { return contains(marketRegions, location); }
+    public boolean isInSpawn(Location location) { return contains(spawnRegions, location); }
+    public boolean isInWarzone(Location location) { return contains(warzoneRegions, location); }
+
+    public boolean isInSpawnOrWarzone(Location location) {
+        LogicalZone zone = resolveZone(location);
+        return zone == LogicalZone.SPAWN || zone == LogicalZone.WARZONE;
+    }
+
+    private boolean isManaged(Location location) {
+        return location != null && location.getWorld() != null
+                && managedWorlds.contains(location.getWorld().getName());
+    }
+
+    private boolean contains(List<CuboidRegion> regions, Location location) {
+        if (location == null) return false;
+        for (CuboidRegion region : regions) {
+            if (region.contains(location)) return true;
         }
         return false;
     }
 
-    public boolean isInWarzone(Location loc) {
-        if (loc == null) return false;
-        for (CuboidRegion region : warzoneRegions) {
-            if (region.contains(loc)) return true;
+    private boolean containsHorizontally(List<CuboidRegion> regions, Location location) {
+        if (location == null) return false;
+        for (CuboidRegion region : regions) {
+            if (region.containsHorizontally(location)) return true;
         }
         return false;
     }
 
-    public boolean isInSpawnOrWarzone(Location loc) {
-        return isInSpawn(loc) || isInWarzone(loc);
+    public enum LogicalZone {
+        SPAWN,
+        MARKET,
+        WARZONE,
+        WILDERNESS,
+        OTHER
     }
 }

@@ -22,5 +22,6 @@ public class CommendationProfileViewedEvent extends Event {
 
     @Override
     public HandlerList getHandlers() { return HANDLERS; }
+
     public static HandlerList getHandlerList() { return HANDLERS; }
 }
